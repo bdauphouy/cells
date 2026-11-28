@@ -7,6 +7,7 @@ import gridVertexShader from "@/lib/shaders/grid.vert.glsl";
 import Hls from "hls.js";
 import { createLightboxControls } from "@/components/lightbox-controls";
 import { createScrubHud } from "@/components/scrub-hud";
+import { createCoffeeBeans } from "@/components/coffee-beans";
 import { COFFEE_BREAK_EVENT, ESPRESSO_EVENT } from "@/lib/espresso";
 import { useEffect, useRef } from "react";
 import * as THREE from "three";
@@ -746,9 +747,10 @@ export default function SpiralCarousel({
     const fogCrema = new THREE.Color(CREMA);
     let fogTarget = fogPlain;
     const onEspresso = (e: Event) => {
-      fogTarget = (e as CustomEvent<boolean>).detail ? fogCrema : fogPlain;
+      const on = (e as CustomEvent<boolean>).detail;
+      fogTarget = on ? fogCrema : fogPlain;
+      beans.setOn(on);
     };
-    window.addEventListener(ESPRESSO_EVENT, onEspresso);
     let onBreak = false;
     const onCoffeeBreak = (e: Event) => {
       onBreak = (e as CustomEvent<boolean>).detail;
@@ -857,8 +859,15 @@ export default function SpiralCarousel({
     gridMesh.renderOrder = -1;
     scene.add(gridMesh);
     const gu = gridMaterial.uniforms;
+
+    // Espresso mode's beans, orbiting the strip; see coffee-beans.ts. Listened
+    // for only once they exist.
+    const beans = createCoffeeBeans(renderer, { lowPower, reducedMotion });
+    scene.add(beans.object);
+    window.addEventListener(ESPRESSO_EVENT, onEspresso);
     const camera = new THREE.PerspectiveCamera(35, 1, 0.1, 100);
     camera.position.set(0, 0, CAMERA_Z);
+    beans.warm(scene, camera);
     // The loop projects card centres before the first render, which is what
     // would otherwise fill this in.
     camera.updateMatrixWorld();
@@ -1069,6 +1078,13 @@ export default function SpiralCarousel({
         },
       });
       const mesh = new THREE.Mesh(cardMedia.geometry, material);
+      /* After the coffee beans, which share the transparent pass with the
+       * cards but are solid: drawn first, they leave depth behind for a card
+       * behind them to test against, and a card in front still blends over
+       * them. The other way round, a card's invisible fringe — the swollen
+       * plane round a cloud, alpha near zero but still written to the depth
+       * buffer — would cut holes in any bean behind it. */
+      mesh.renderOrder = 1;
       scene.add(mesh);
       cards.push({
         mesh,
@@ -1854,6 +1870,17 @@ export default function SpiralCarousel({
       // Espresso mode's crema, poured into the clouds over about a second.
       if (fogColor.equals(fogTarget) === false)
         fogColor.lerp(fogTarget, 1 - Math.pow(1 - CREMA_EASING, step));
+      beans.update({
+        dt,
+        speed: frozen ? 0 : speed,
+        radius,
+        verticalGap,
+        angleGap,
+        phase: HELIX_PHASE,
+        camera,
+        // A real pointer only; on a touch device it is always parked.
+        pointer: !frozen && Math.abs(pointer.x) <= 1 ? pointer : null,
+      });
       // Under the pointer, trailing it a little, like something with weight.
       const follow = 1 - Math.pow(1 - GRID_WELL_FOLLOW, step);
       wellX += (wellTargetX - wellX) * follow;
@@ -2183,6 +2210,7 @@ export default function SpiralCarousel({
       }
       for (const clip of media) clip.posterTexture.dispose();
       for (const geometry of geometries.values()) geometry.dispose();
+      beans.dispose();
       renderer.dispose();
       window.removeEventListener(ESPRESSO_EVENT, onEspresso);
       window.removeEventListener(COFFEE_BREAK_EVENT, onCoffeeBreak);
