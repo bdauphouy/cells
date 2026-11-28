@@ -27,6 +27,9 @@ export type Client = {
   phone: string;
   // Instagram/TikTok handle or any other way they reach out.
   social: string;
+  // Printed on invoices: the buyer's RTN (or any tax ID) and billing address.
+  taxId: string;
+  address: string;
   notes: string;
   createdAt: number;
 };

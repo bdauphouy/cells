@@ -25,7 +25,7 @@ Portfolio site for Celeste Cuestas, a video editor from Honduras. Her reels ride
 - **Cloud banks**: a custom shader morphs leaving cards into puffs of vapour and condenses new ones out of them.
 - **Fullscreen lightbox**: a tap grows the card from its exact on-screen rect into a real player with a seekable timeline, title and description.
 - **Direct uploads with a burned-in watermark**: videos go from the browser straight to Livepeer over tus, after the logo is drawn onto every frame with WebCodecs.
-- **Admin dashboard**: library, hero overlay (bio, tools, socials, CV), watermark, a Kanban client board and per-section access for a second account.
+- **Admin dashboard**: library, hero overlay (bio, tools, socials, CV), watermark, a Kanban client board with printable invoices laid out for Honduras, and per-section access for a second account.
 - **Cookieless analytics**: daily views and unique visitors by country, browser, device and referrer, with no IP or user agent stored.
 - **Small surprises**: a custom cell-shaped cursor, and typing "cafe" pours the whole page into espresso.
 

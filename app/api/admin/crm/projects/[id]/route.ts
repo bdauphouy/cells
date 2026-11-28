@@ -19,7 +19,7 @@ export async function PATCH(
 
   let client: Client | null = null;
   if (newClientName) {
-    client = await createClient({ name: newClientName, email: "", phone: "", social: "", notes: "" });
+    client = await createClient({ name: newClientName, email: "", phone: "", social: "", taxId: "", address: "", notes: "" });
     parsed.value.clientId = client.id;
   }
 

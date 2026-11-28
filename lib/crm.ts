@@ -20,13 +20,23 @@ export async function getCrm(): Promise<{ clients: Client[]; projects: Project[]
     db().hgetall<Record<string, Project>>(PROJECTS_KEY),
   ]);
   return {
-    clients: Object.values(clients ?? {}).sort((a, b) => a.name.localeCompare(b.name)),
+    clients: Object.values(clients ?? {})
+      .map(withClientDefaults)
+      .sort((a, b) => a.name.localeCompare(b.name)),
     projects: Object.values(projects ?? {}).sort((a, b) => a.order - b.order),
   };
 }
 
+// Clients saved before invoices existed have no tax ID or address yet.
+const withClientDefaults = (c: Client): Client => ({ ...c, taxId: c.taxId ?? "", address: c.address ?? "" });
+
 export async function getClient(id: string) {
-  return db().hget<Client>(CLIENTS_KEY, id);
+  const client = await db().hget<Client>(CLIENTS_KEY, id);
+  return client ? withClientDefaults(client) : null;
+}
+
+export async function getProject(id: string) {
+  return db().hget<Project>(PROJECTS_KEY, id);
 }
 
 export async function createClient(input: ClientInput): Promise<Client> {
@@ -43,10 +53,14 @@ export async function updateClient(id: string, patch: Partial<ClientInput>) {
   return client;
 }
 
-export async function deleteClient(id: string): Promise<"ok" | "not_found" | "has_projects"> {
+export async function deleteClient(
+  id: string,
+  hasInvoices: boolean,
+): Promise<"ok" | "not_found" | "has_projects" | "has_invoices"> {
   if (!(await getClient(id))) return "not_found";
   const { projects } = await getCrm();
   if (projects.some((p) => p.clientId === id)) return "has_projects";
+  if (hasInvoices) return "has_invoices";
   await db().hdel(CLIENTS_KEY, id);
   return "ok";
 }
@@ -59,7 +73,7 @@ export async function createProject(input: ProjectInput): Promise<Project> {
 }
 
 export async function updateProject(id: string, patch: Partial<ProjectInput>) {
-  const current = await db().hget<Project>(PROJECTS_KEY, id);
+  const current = await getProject(id);
   if (!current) return null;
   const project: Project = { ...current, ...patch, updatedAt: Date.now() };
   await db().hset(PROJECTS_KEY, { [id]: project });
@@ -91,9 +105,9 @@ export function parseClient(body: unknown, partial: boolean): Parsed<Partial<Cli
   const b = body as Record<string, unknown>;
   const out: Partial<ClientInput> = {};
 
-  for (const key of ["name", "email", "phone", "social", "notes"] as const) {
+  for (const key of ["name", "email", "phone", "social", "taxId", "address", "notes"] as const) {
     if (b[key] === undefined) continue;
-    const value = str(b[key], key === "notes" ? MAX_TEXT : 200);
+    const value = str(b[key], key === "notes" ? MAX_TEXT : key === "address" ? 500 : 200);
     if (value === undefined) return { ok: false, error: `Invalid ${key}` };
     out[key] = value;
   }
@@ -104,6 +118,8 @@ export function parseClient(body: unknown, partial: boolean): Parsed<Partial<Cli
     out.email ??= "";
     out.phone ??= "";
     out.social ??= "";
+    out.taxId ??= "";
+    out.address ??= "";
     out.notes ??= "";
   }
   return { ok: true, value: out };

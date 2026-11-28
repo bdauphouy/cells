@@ -1342,3 +1342,23 @@ html[data-espresso] {
     }
   }
 }
+
+/* ── Printable invoice ─────────────────────────────────────────────────────
+ * /admin/invoices/[id] lays out its own A4 sheet with its own margins, so the
+ * printer's margins and the browser's headers are turned off, and the sheet
+ * keeps its background colours (the payment box, the stamp). */
+@media print {
+  @page {
+    size: A4;
+    margin: 0;
+  }
+  body:has([data-invoice-page]) {
+    background: white;
+    print-color-adjust: exact;
+    -webkit-print-color-adjust: exact;
+  }
+}
+body:has([data-invoice-page]) {
+  background: var(--color-neutral-200);
+  color-scheme: light;
+}

@@ -13,7 +13,7 @@ export async function POST(request: Request) {
 
   let client: Client | null = null;
   if (newClientName) {
-    client = await createClient({ name: newClientName, email: "", phone: "", social: "", notes: "" });
+    client = await createClient({ name: newClientName, email: "", phone: "", social: "", taxId: "", address: "", notes: "" });
     parsed.value.clientId = client.id;
   } else if (!(await getClient(parsed.value.clientId!))) {
     return Response.json({ error: "Unknown client" }, { status: 400 });

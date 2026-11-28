@@ -59,6 +59,7 @@ const FIELDS = [
   { key: "email", label: "Email", placeholder: "name@example.com", type: "email" },
   { key: "phone", label: "Phone / WhatsApp", placeholder: "+33 6 12 34 56 78", type: "tel" },
   { key: "social", label: "Instagram / TikTok", placeholder: "@handle", type: "text" },
+  { key: "taxId", label: "RTN / tax ID", placeholder: "For invoices", type: "text" },
 ] as const;
 
 function ClientForm({
@@ -77,6 +78,8 @@ function ClientForm({
     email: existing?.email ?? "",
     phone: existing?.phone ?? "",
     social: existing?.social ?? "",
+    taxId: existing?.taxId ?? "",
+    address: existing?.address ?? "",
     notes: existing?.notes ?? "",
   });
   const [saving, setSaving] = useState(false);
@@ -157,12 +160,22 @@ function ClientForm({
           ))}
         </div>
         <div className="grid gap-1.5">
+          <Label htmlFor="client-address">Billing address</Label>
+          <Textarea
+            id="client-address"
+            value={values.address}
+            onChange={(e) => setValues({ ...values, address: e.target.value })}
+            placeholder="Printed on their invoices"
+            className="min-h-14"
+          />
+        </div>
+        <div className="grid gap-1.5">
           <Label htmlFor="client-notes">Notes</Label>
           <Textarea
             id="client-notes"
             value={values.notes}
             onChange={(e) => setValues({ ...values, notes: e.target.value })}
-            placeholder="How you met, preferences, billing details…"
+            placeholder="How you met, preferences…"
             className="min-h-16"
           />
         </div>

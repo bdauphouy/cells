@@ -1,7 +1,7 @@
 "use client";
 
 import { useState } from "react";
-import { Trash2 } from "lucide-react";
+import { FileText, Trash2 } from "lucide-react";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import {
@@ -26,7 +26,9 @@ import {
   type Project,
   type ProjectStatus,
 } from "@/lib/crm-model";
+import { invoiceTotals, type Invoice } from "@/lib/invoice-model";
 import { NativeSelect } from "./fields";
+import { InvoiceStatusPill, isOverdue } from "./invoice-fields";
 
 const NEW_CLIENT = "__new__";
 
@@ -45,6 +47,10 @@ type Props = {
   onClose: () => void;
   onSaved: (project: Project, client: Client | null) => void;
   onDeleted: (id: string) => void;
+  invoices: Invoice[];
+  onOpenInvoice: (invoice: Invoice) => void;
+  // Starts a new invoice prefilled from the project as last saved.
+  onCreateInvoice: (project: Project) => void;
 };
 
 export default function ProjectDialog({ draft, onClose, ...rest }: Props) {
@@ -68,6 +74,9 @@ function ProjectForm({
   onClose,
   onSaved,
   onDeleted,
+  invoices,
+  onOpenInvoice,
+  onCreateInvoice,
 }: Props & { draft: ProjectDraft }) {
   const existing = draft.mode === "edit" ? draft.project : null;
   const initialClient =
@@ -315,6 +324,16 @@ function ProjectForm({
         )}
       </fieldset>
 
+      {/* Outside the fieldset so a read-only viewer can still open them. */}
+      {existing && (
+        <ProjectInvoices
+          invoices={invoices.filter((i) => i.projectId === existing.id)}
+          readOnly={readOnly}
+          onOpen={onOpenInvoice}
+          onCreate={() => onCreateInvoice(existing)}
+        />
+      )}
+
       {readOnly ? (
         <DialogFooter>
           <Button type="button" variant="outline" onClick={onClose}>
@@ -348,5 +367,54 @@ function ProjectForm({
         </DialogFooter>
       )}
     </form>
+  );
+}
+
+function ProjectInvoices({
+  invoices,
+  readOnly,
+  onOpen,
+  onCreate,
+}: {
+  invoices: Invoice[];
+  readOnly: boolean;
+  onOpen: (invoice: Invoice) => void;
+  onCreate: () => void;
+}) {
+  return (
+    <div className="grid gap-2">
+      <div className="flex items-center justify-between">
+        <span className="text-sm font-medium">Invoices</span>
+        {!readOnly && (
+          <Button type="button" variant="ghost" size="xs" onClick={onCreate}>
+            <FileText />
+            Create invoice
+          </Button>
+        )}
+      </div>
+      {invoices.length ? (
+        <ul className="grid gap-1">
+          {invoices.map((i) => (
+            <li key={i.id}>
+              <button
+                type="button"
+                onClick={() => onOpen(i)}
+                className="flex w-full items-center justify-between gap-3 rounded-lg px-2.5 py-1.5 text-left hover:bg-muted"
+              >
+                <span className="truncate tabular-nums">{i.number ?? "Draft"}</span>
+                <span className="flex shrink-0 items-center gap-2 text-xs tabular-nums">
+                  {formatMoney(invoiceTotals(i).total, i.currency)}
+                  <InvoiceStatusPill status={i.status} overdue={isOverdue(i)} />
+                </span>
+              </button>
+            </li>
+          ))}
+        </ul>
+      ) : (
+        <p className="text-xs text-muted-foreground">
+          {readOnly ? "No invoices yet." : "No invoices yet. Create one from what's still owed."}
+        </p>
+      )}
+    </div>
   );
 }

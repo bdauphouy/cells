@@ -7,6 +7,7 @@ import {
   Plus,
   RefreshCw,
   Search,
+  Settings2,
   SquareKanban,
   Users,
   Wallet,
@@ -28,12 +29,26 @@ import {
   type Project,
   type ProjectStatus,
 } from "@/lib/crm-model";
+import {
+  DEFAULT_INVOICE_SETTINGS,
+  invoiceTotals,
+  type Invoice,
+  type InvoiceSettings,
+} from "@/lib/invoice-model";
 import { cn } from "@/lib/utils";
 import ClientDialog, { type ClientDraft } from "./ClientDialog";
+import InvoiceDialog, { type InvoiceDraft } from "./InvoiceDialog";
+import InvoiceSettingsDialog from "./InvoiceSettingsDialog";
 import ProjectDialog, { type ProjectDraft } from "./ProjectDialog";
 import { STATUS_DOT, StatusPill, formatDue, todayIso } from "./fields";
+import { InvoiceStatusPill, isOverdue } from "./invoice-fields";
 
-type View = "board" | "clients";
+type View = "board" | "clients" | "invoices";
+const VIEW_LABELS: Record<View, string> = {
+  board: "Board",
+  clients: "Clients",
+  invoices: "Invoices",
+};
 // The Done column only grows, so it shows the latest few unless asked.
 const DONE_PREVIEW = 8;
 
@@ -48,6 +63,9 @@ export default function CrmSection({
 }) {
   const [clients, setClients] = useState<Client[]>([]);
   const [projects, setProjects] = useState<Project[]>([]);
+  const [invoices, setInvoices] = useState<Invoice[]>([]);
+  const [invoiceSettings, setInvoiceSettings] =
+    useState<InvoiceSettings>(DEFAULT_INVOICE_SETTINGS);
   const [loaded, setLoaded] = useState(false);
   const [error, setError] = useState("");
   const [reloadKey, setReloadKey] = useState(0);
@@ -56,6 +74,8 @@ export default function CrmSection({
   const [showAllDone, setShowAllDone] = useState(false);
   const [projectDraft, setProjectDraft] = useState<ProjectDraft | null>(null);
   const [clientDraft, setClientDraft] = useState<ClientDraft | null>(null);
+  const [invoiceDraft, setInvoiceDraft] = useState<InvoiceDraft | null>(null);
+  const [settingsOpen, setSettingsOpen] = useState(false);
   const [dragId, setDragId] = useState<string | null>(null);
   const [dropTarget, setDropTarget] = useState<{ status: ProjectStatus; index: number } | null>(
     null,
@@ -69,12 +89,19 @@ export default function CrmSection({
     fetch("/api/admin/crm")
       .then((res) => {
         if (!res.ok) throw new Error(`Request failed (${res.status})`);
-        return res.json() as Promise<{ clients: Client[]; projects: Project[] }>;
+        return res.json() as Promise<{
+          clients: Client[];
+          projects: Project[];
+          invoices: Invoice[];
+          invoiceSettings: InvoiceSettings;
+        }>;
       })
       .then((data) => {
         if (cancelled) return;
         setClients(data.clients);
         setProjects(data.projects);
+        setInvoices(data.invoices);
+        setInvoiceSettings(data.invoiceSettings);
         setLoaded(true);
         setError("");
       })
@@ -112,6 +139,13 @@ export default function CrmSection({
     );
   const upsertProject = (project: Project) =>
     setProjects((list) => [...list.filter((p) => p.id !== project.id), project]);
+  // Newest first, like the API returns them.
+  const upsertInvoice = (invoice: Invoice) =>
+    setInvoices((list) =>
+      [...list.filter((i) => i.id !== invoice.id), invoice].sort(
+        (a, b) => b.createdAt - a.createdAt,
+      ),
+    );
 
   // Optimistic: the card moves immediately and snaps back if the save fails.
   const moveProject = async (id: string, status: ProjectStatus, order: number) => {
@@ -189,7 +223,7 @@ export default function CrmSection({
 
   const viewToggle = (
     <div className="flex rounded-lg bg-muted p-0.5" role="group" aria-label="View">
-      {(["board", "clients"] as const).map((v) => (
+      {(["board", "clients", "invoices"] as const).map((v) => (
         <button
           key={v}
           type="button"
@@ -202,7 +236,7 @@ export default function CrmSection({
               : "text-muted-foreground hover:text-foreground",
           )}
         >
-          {v === "board" ? "Board" : "Clients"}
+          {VIEW_LABELS[v]}
         </button>
       ))}
     </div>
@@ -212,7 +246,11 @@ export default function CrmSection({
     <>
       <SectionHeader
         title="Clients"
-        description="Your projects as a board, from first contact to paid and delivered. Drag a card to another column, or open it to change its status, amounts and notes."
+        description={
+          view === "invoices"
+            ? "Invoices made out to your clients, in Spanish and laid out for Honduras. Open one to print it or save it as a PDF."
+            : "Your projects as a board, from first contact to paid and delivered. Drag a card to another column, or open it to change its status, amounts and notes."
+        }
         actions={
           <>
             {viewToggle}
@@ -224,10 +262,21 @@ export default function CrmSection({
             >
               <RefreshCw />
             </Button>
+            {view === "invoices" && (
+              <Button variant="outline" onClick={() => setSettingsOpen(true)}>
+                <Settings2 />
+                Invoice settings
+              </Button>
+            )}
             {readOnly ? null : view === "board" ? (
               <Button onClick={() => setProjectDraft({ mode: "new", status: "pending" })}>
                 <Plus />
                 New project
+              </Button>
+            ) : view === "invoices" ? (
+              <Button onClick={() => setInvoiceDraft({ mode: "new" })}>
+                <Plus />
+                New invoice
               </Button>
             ) : (
               <Button onClick={() => setClientDraft({ mode: "new" })}>
@@ -401,12 +450,20 @@ export default function CrmSection({
             </div>
           </div>
         </>
-      ) : (
+      ) : view === "clients" ? (
         <ClientsTable
           loaded={loaded}
           clients={clients}
           projects={projects}
           onOpen={(client) => setClientDraft({ mode: "edit", client })}
+        />
+      ) : (
+        <InvoicesTable
+          loaded={loaded}
+          invoices={invoices}
+          clientName={clientName}
+          projectTitle={(id) => projects.find((p) => p.id === id)?.title ?? null}
+          onOpen={(invoice) => setInvoiceDraft({ mode: "edit", invoice })}
         />
       )}
 
@@ -422,6 +479,43 @@ export default function CrmSection({
           upsertProject(project);
         }}
         onDeleted={(id) => setProjects((list) => list.filter((p) => p.id !== id))}
+        invoices={invoices}
+        onOpenInvoice={(invoice) => {
+          setProjectDraft(null);
+          setInvoiceDraft({ mode: "edit", invoice });
+        }}
+        onCreateInvoice={(project) => {
+          setProjectDraft(null);
+          setInvoiceDraft({ mode: "new", project });
+        }}
+      />
+
+      <InvoiceDialog
+        readOnly={readOnly}
+        draft={invoiceDraft}
+        clients={clients}
+        projects={projects}
+        settings={invoiceSettings}
+        defaultCurrency={defaultCurrency}
+        onClose={() => setInvoiceDraft(null)}
+        onSaved={(invoice, project) => {
+          upsertInvoice(invoice);
+          if (project) upsertProject(project);
+          // An invoice that was just issued, paid or voided stays open on its
+          // new state; a saved draft closes from the dialog itself.
+          if (invoice.status !== "draft") {
+            setInvoiceDraft((d) => (d ? { mode: "edit", invoice } : d));
+          }
+        }}
+        onDeleted={(id) => setInvoices((list) => list.filter((i) => i.id !== id))}
+      />
+
+      <InvoiceSettingsDialog
+        open={settingsOpen}
+        readOnly={readOnly}
+        settings={invoiceSettings}
+        onClose={() => setSettingsOpen(false)}
+        onSaved={setInvoiceSettings}
       />
 
       <ClientDialog
@@ -623,6 +717,101 @@ function ClientsTable({
                         currency: p.currency,
                       }))
                     : "—"}
+                </td>
+              </tr>
+            );
+          })}
+        </tbody>
+      </table>
+    </Card>
+  );
+}
+
+function InvoicesTable({
+  loaded,
+  invoices,
+  clientName,
+  projectTitle,
+  onOpen,
+}: {
+  loaded: boolean;
+  invoices: Invoice[];
+  clientName: (id: string) => string;
+  projectTitle: (id: string) => string | null;
+  onOpen: (invoice: Invoice) => void;
+}) {
+  if (!loaded) return <Skeleton className="h-48 rounded-xl" />;
+  if (!invoices.length) {
+    return (
+      <Card className="items-center p-10 text-center text-sm text-muted-foreground">
+        No invoices yet. Create one here, or open a project on the board and invoice it from
+        there. Set your details in Invoice settings first.
+      </Card>
+    );
+  }
+
+  return (
+    <Card className="overflow-x-auto p-0">
+      <table className="w-full min-w-[44rem] text-sm">
+        <thead className="text-left text-xs text-muted-foreground">
+          <tr className="border-b border-border">
+            <th className="px-4 py-2.5 font-medium">Number</th>
+            <th className="px-4 py-2.5 font-medium">Client</th>
+            <th className="px-4 py-2.5 font-medium">Issued</th>
+            <th className="px-4 py-2.5 font-medium">Due</th>
+            <th className="px-4 py-2.5 text-right font-medium">Total</th>
+            <th className="px-4 py-2.5 font-medium">Status</th>
+          </tr>
+        </thead>
+        <tbody>
+          {invoices.map((i) => {
+            const overdue = isOverdue(i);
+            const project = i.projectId ? projectTitle(i.projectId) : null;
+            return (
+              <tr
+                key={i.id}
+                onClick={() => onOpen(i)}
+                className="cursor-pointer border-b border-border last:border-0 hover:bg-muted/50"
+              >
+                <td className="px-4 py-3">
+                  <button
+                    type="button"
+                    className={cn(
+                      "text-left tabular-nums outline-none focus-visible:underline",
+                      i.number ? "font-medium" : "text-muted-foreground",
+                    )}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onOpen(i);
+                    }}
+                  >
+                    {i.number ?? "Draft"}
+                  </button>
+                </td>
+                <td className="max-w-56 px-4 py-3">
+                  <span className="grid">
+                    <span className="truncate">{i.customer?.name ?? clientName(i.clientId)}</span>
+                    {project && (
+                      <span className="truncate text-xs text-muted-foreground">{project}</span>
+                    )}
+                  </span>
+                </td>
+                <td className="px-4 py-3 text-muted-foreground tabular-nums">
+                  {formatDue(i.issueDate)}
+                </td>
+                <td
+                  className={cn(
+                    "px-4 py-3 tabular-nums",
+                    overdue ? "text-destructive" : "text-muted-foreground",
+                  )}
+                >
+                  {i.dueDate ? formatDue(i.dueDate) : "—"}
+                </td>
+                <td className="px-4 py-3 text-right font-medium tabular-nums">
+                  {formatMoney(invoiceTotals(i).total, i.currency)}
+                </td>
+                <td className="px-4 py-3">
+                  <InvoiceStatusPill status={i.status} overdue={overdue} />
                 </td>
               </tr>
             );
