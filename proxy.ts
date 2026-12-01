@@ -13,7 +13,7 @@ const OPEN_PATHS = new Set(["/admin/login", "/api/admin/login"]);
 // new one stays closed to the member until it's mapped here.
 const API_SECTIONS: [prefix: string, section: AdminSection][] = [
   ["/api/admin/videos", "library"],
-  ["/api/admin/livepeer-upload", "library"],
+  ["/api/admin/upload", "library"],
   ["/api/admin/crm", "clients"],
   ["/api/admin/stats", "analytics"],
   ["/api/admin/hero", "hero"],

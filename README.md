@@ -14,7 +14,7 @@
 
 # Cells Edition
 
-Portfolio site for Celeste Cuestas, a video editor from Honduras. Her reels ride a WebGL helix, condense out of cloud banks at either end and open into a fullscreen player on tap, streamed from Livepeer as adaptive HLS straight into three.js textures. A private dashboard lets her manage the library, the hero overlay, a watermark and her client projects without redeploying.
+Portfolio site for Celeste Cuestas, a video editor from Honduras. Her reels ride a WebGL helix, condense out of cloud banks at either end and open into a fullscreen player on tap, streamed from Cloudflare R2 as adaptive HLS straight into three.js textures. A private dashboard lets her manage the library, the hero overlay, a watermark and her client projects without redeploying.
 
 > [!TIP]
 > Live at https://www.cellsedition.com.
@@ -24,7 +24,7 @@ Portfolio site for Celeste Cuestas, a video editor from Honduras. Her reels ride
 - **Spiral of reels**: portrait and landscape clips share one helix, every clip shows once before any repeats, and wheel, drag or arrow keys scrub the strip.
 - **Cloud banks**: a custom shader morphs leaving cards into puffs of vapour and condenses new ones out of them.
 - **Fullscreen lightbox**: a tap grows the card from its exact on-screen rect into a real player with a seekable timeline, title and description.
-- **Direct uploads with a burned-in watermark**: videos go from the browser straight to Livepeer over tus, after the logo is drawn onto every frame with WebCodecs.
+- **In-browser encoding with a burned-in watermark**: the dashboard encodes each upload to a two-rung HLS ladder with WebCodecs, drawing the logo onto every frame, then sends the files straight to R2 through signed URLs.
 - **Admin dashboard**: library, hero overlay (bio, tools, socials, CV), watermark, a Kanban client board with printable invoices laid out for Honduras, and per-section access for a second account.
 - **Cookieless analytics**: daily views and unique visitors by country, browser, device and referrer, with no IP or user agent stored.
 - **Small surprises**: a custom cell-shaped cursor, and typing "cafe" pours the whole page into espresso.
@@ -35,17 +35,17 @@ Portfolio site for Celeste Cuestas, a video editor from Honduras. Her reels ride
 flowchart LR
   Visitor[Visitor] --> Page["app/page.tsx"]
   Page --> Redis[("Upstash Redis")]
-  Visitor -- "HLS" --> Livepeer[Livepeer]
+  Visitor -- "HLS" --> R2[("Cloudflare R2")]
   Admin[Admin dashboard] --> Proxy["proxy.ts"]
   Proxy --> Redis
   Proxy --> Blob[("Vercel Blob")]
-  Admin -- "tus upload" --> Livepeer
+  Admin -- "signed PUT" --> R2
 ```
 
-- **Video bytes never touch the app**: uploads go from the browser to Livepeer, playback goes from Livepeer to the browser, and Redis only keeps the library entries.
+- **Video bytes never touch the app**: uploads go from the browser to R2, playback goes from R2 to the browser, and Redis only keeps the library entries.
 - **Only visible cards decode**: a card shows its poster until it is on screen, card streams are capped at a low rendition, and a phone decodes one card at a time.
 - **No two cards ever cross**: card spacing, curl and climb are tuned together and checked numerically for mixes of aspect ratios.
-- **Livepeer is the source of truth**: each dashboard load reconciles the Redis library with the assets that exist upstream.
+- **Keys, not URLs**: library entries store an R2 prefix and public URLs are derived from `R2_PUBLIC_URL`, so moving the bucket to another domain is one variable.
 - **Stateless sessions**: two fixed accounts, a signed cookie, scrypt hashes in Redis, and `proxy.ts` maps each admin route to a section and an access level.
 
 ## Stack
@@ -54,21 +54,21 @@ flowchart LR
 | --------- | --------------------------------------------------- |
 | Framework | Next.js 16 (App Router), React 19, TypeScript       |
 | 3D        | three.js with custom GLSL shaders                   |
-| Video     | Livepeer (hosting, encoding), hls.js, tus-js-client |
+| Video     | Cloudflare R2, Mediabunny (WebCodecs), hls.js       |
 | Data      | Upstash Redis, Vercel Blob                          |
 | UI        | Tailwind CSS 4, shadcn/ui, lucide-react             |
 | Hosting   | Vercel                                              |
 
 ## Run it locally
 
-Needs Node.js 20.9+, pnpm 11, a Livepeer API key and an Upstash Redis database.
+Needs Node.js 20.9+, pnpm 11, a Cloudflare R2 bucket and an Upstash Redis database.
 
 ```bash
 pnpm install
 pnpm dev
 ```
 
-Put `ADMIN_PASSWORD`, `LIVEPEER_API_KEY`, `KV_REST_API_URL`, `KV_REST_API_TOKEN` and `BLOB_READ_WRITE_TOKEN` in a gitignored `.env.local`.
+Put `ADMIN_PASSWORD`, `KV_REST_API_URL`, `KV_REST_API_TOKEN`, `BLOB_READ_WRITE_TOKEN` and the R2 settings (`R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `R2_BUCKET`, `R2_PUBLIC_URL`) in a gitignored `.env.local`. The bucket needs a CORS rule allowing `GET`/`HEAD` from the site and `PUT` with `Content-Type` from the dashboard.
 
 ## Project structure
 
@@ -77,7 +77,7 @@ app/
   components/   WebGL spiral, overlay, cursor, admin sections
   admin/        sign-in page and dashboard
   api/          admin routes and the visit beacon
-lib/            Redis, Livepeer, auth, analytics, watermark
+lib/            Redis, R2, video encoding, auth, analytics, watermark
 lib/shaders/    card and grid GLSL shaders
 public/         wordmark, tool and social icons
 proxy.ts        auth and per-section access for /admin

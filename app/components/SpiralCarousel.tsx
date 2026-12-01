@@ -12,32 +12,32 @@ import { COFFEE_BREAK_EVENT, ESPRESSO_EVENT } from "@/lib/espresso";
 import { useEffect, useRef } from "react";
 import * as THREE from "three";
 
-// Type-only, so nothing from the library module (Redis, Livepeer) reaches the
+// Type-only, so nothing from the library module (Redis, R2) reaches the
 // client bundle — the import is erased at compile time.
 import type { ResolvedCard } from "@/lib/library";
 import { SPIRAL_CARDS } from "@/lib/constants";
 
 /* ── Video source ──────────────────────────────────────────────────────────
- * Served from Livepeer as adaptive HLS. Safari plays an .m3u8 natively
+ * Served from Cloudflare R2 as adaptive HLS, encoded in the admin's browser
+ * at upload (see lib/encode-video). Safari plays an .m3u8 natively
  * through `src`; every other engine needs hls.js to feed the stream into the
  * same plain <video> element via MediaSource — so a video element stays an
  * ordinary <video> either way, which is what lets THREE.VideoTexture read it
  * at all (a player wrapper would hide its <video> in shadow DOM, out of
- * reach). URLs come resolved from Livepeer's playback-info endpoint rather
- * than templated from a playback id, which Livepeer warns against.
+ * reach).
  */
 
 // hls.js's cold-start bandwidth guess (its default abrEwmaDefaultEstimate)
-// is 500 Kbps, below the bottom rung Livepeer generates (~770 Kbps for a
-// portrait clip) — so every fresh Hls instance starts at the lowest
+// is 500 Kbps, below the bottom rung of our ladder (~900 Kbps) — so every
+// fresh Hls instance starts at the lowest
 // rendition no matter the real connection speed, then climbs once it's
 // measured actual segment downloads. A fresh instance is created on every
 // card activation and every fullscreen open, so that low-then-better dip
 // was repeating constantly rather than happening once. Assuming a decent
-// connection up front (above the top rung, ~2.2 Mbps) starts at the best
+// connection up front (above the top rung, ~3.5 Mbps) starts at the best
 // rendition immediately; ABR still steps down for anyone who's actually
 // slower.
-const INITIAL_BANDWIDTH_ESTIMATE = 3_000_000;
+const INITIAL_BANDWIDTH_ESTIMATE = 5_000_000;
 
 /* ...which is right for the lightbox and wrong for a card. A card on the helix
  * is drawn at roughly 120x200 css px on a phone, so the estimate above puts
@@ -47,12 +47,11 @@ const INITIAL_BANDWIDTH_ESTIMATE = 3_000_000;
  * cannot land on those pixels, and it is spent on the frames where the spiral
  * is moving.
  *
- * The ladder these assets actually publish is two rungs, ~770 Kbps and
- * ~2.2 Mbps, and its master playlist carries no RESOLUTION at all — so a cap
- * written against `level.height` would find nothing to compare and quietly
- * fall through to whatever its no-match branch did. Bitrate is the attribute
- * that is always there; height is only consulted when a manifest bothers to
- * declare it. Cards take the highest rung inside both limits, the lightbox
+ * The ladder lib/encode-video publishes is two rungs: 480p-ish at ~900 Kbps
+ * and up to 1080p at ~3.5 Mbps (one rung only for small sources). Bitrate is
+ * the attribute every manifest carries — the old Livepeer ones declared no
+ * RESOLUTION at all — so it leads; height is only consulted when a manifest
+ * declares it. Cards take the highest rung inside both limits, the lightbox
  * passes limits wide enough to keep the top one.
  */
 const CARD_MAX_BITRATE = 1_500_000;
@@ -512,8 +511,8 @@ const MAX_LIVE_MOBILE = 14;
  *
  * Since `priority` is already distance from the centre of the screen, a budget
  * of one resolves to the card passing through the middle — the one being
- * looked at. Every other card sits on its poster, which for a Livepeer asset is
- * the clip's first keyframe (see resolvePlayback), so the rest of the strip
+ * looked at. Every other card sits on its poster, which is the clip's first
+ * frame (see lib/encode-video), so the rest of the strip
  * reads as stills and the middle of it plays. Tapping any card still opens the
  * lightbox, which is its own stream and unaffected by this.
  *
@@ -888,7 +887,7 @@ export default function SpiralCarousel({
 
     const textureLoader = new THREE.TextureLoader();
 
-    /* Livepeer doesn't guarantee a thumbnail for every asset, so a card
+    /* Every upload gets a poster, but the type allows none, so a card
      * without one shows a flat fog-toned fill until its video activates.
      *
      * These bytes are fogColor's own channels, which three keeps in linear

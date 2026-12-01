@@ -9,7 +9,6 @@ import {
   useSyncExternalStore,
 } from "react";
 import { useRouter } from "next/navigation";
-import * as tus from "tus-js-client";
 import {
   ChartColumn,
   CircleAlert,
@@ -89,7 +88,6 @@ import {
   PaginationPrevious,
 } from "@/components/ui/pagination";
 
-const POLL_MS = 2000;
 const noopSubscribe = () => () => {};
 const PAGE_SIZE = 8;
 
@@ -132,21 +130,14 @@ type UploadJob = {
   // Snapshot of the settings at the moment the upload started, so a retry
   // burns the same mark even if the settings changed since. null = no mark.
   watermark: WatermarkSettings | null;
-  state: "watermarking" | "uploading" | "processing" | "error";
-  // Meaningful while watermarking and uploading — Livepeer's encoding step shows an
-  // indeterminate loader instead, since it reports no progress at all while
-  // queued and an unreliable one once transcoding starts.
+  // Set when the file goes onto an existing entry (a lost video coming back)
+  // rather than becoming a new one.
+  replaceId?: string;
+  // Encoding happens on this device (WebCodecs), then the files go straight
+  // to R2, then the library entry is written. Each step has its own bar.
+  state: "encoding" | "uploading" | "saving" | "error";
   progress: number;
   error?: string;
-  // Flips true once the bytes have actually reached Livepeer. Before that
-  // the job is still being composed/sent and shows in the upload card;
-  // after, it's treated as "in the library" (encoding in place) even if it
-  // later errors, so errors during encoding surface there instead of
-  // jumping back to the upload card.
-  inLibrary: boolean;
-  // Set once the asset exists on Livepeer's side (right after upload
-  // starts), so a cancel mid-encode has something to delete.
-  assetId?: string;
 };
 
 export default function AdminDashboard({ viewer }: { viewer: Viewer }) {
@@ -178,18 +169,16 @@ export default function AdminDashboard({ viewer }: { viewer: Viewer }) {
   const [watermarkOverride, setWatermarkOverride] = useState<boolean | null>(
     null,
   );
-  // WebCodecs only exists in the browser: the server snapshot assumes
-  // support so SSR and hydration agree, then the client reads the real value.
-  const watermarkSupported = useSyncExternalStore(
+  // Uploads are encoded on this device, which takes WebCodecs. It only exists
+  // in the browser: the server snapshot assumes support so SSR and hydration
+  // agree, then the client reads the real value.
+  const canEncode = useSyncExternalStore(
     noopSubscribe,
     canBurnWatermark,
     () => true,
   );
   const [dragging, setDragging] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
-  const pollRefs = useRef<Map<string, ReturnType<typeof setTimeout>>>(
-    new Map(),
-  );
   const abortRefs = useRef<Map<string, AbortController>>(new Map());
 
   const [editingVideo, setEditingVideo] = useState<LibraryVideo | null>(null);
@@ -217,27 +206,19 @@ export default function AdminDashboard({ viewer }: { viewer: Viewer }) {
         setLoaded(true);
       })();
     }
-    const polls = pollRefs.current;
     const aborts = abortRefs.current;
     return () => {
-      polls.forEach((t) => clearTimeout(t));
       aborts.forEach((c) => c.abort());
     };
   }, [needsWatermark, libraryVisible]);
 
-  const watermarkAvailable = watermarkSupported && !!watermark?.logo;
+  const watermarkAvailable = canEncode && !!watermark?.logo;
   const applyWatermark =
     watermarkAvailable && (watermarkOverride ?? !!watermark?.enabled);
 
   const sortedLibrary = useMemo(
     () => [...library].sort((a, b) => b.createdAt - a.createdAt),
     [library],
-  );
-  // Newest-started first, matching sortedLibrary's ordering, so a job
-  // slots in above the real entries the same way a fresh upload would.
-  const pendingJobs = useMemo(
-    () => [...jobs].reverse().filter((j) => j.inLibrary),
-    [jobs],
   );
   const pageCount = Math.max(1, Math.ceil(sortedLibrary.length / PAGE_SIZE));
   // Derived rather than synced via effect: a delete can shrink pageCount
@@ -265,81 +246,21 @@ export default function AdminDashboard({ viewer }: { viewer: Viewer }) {
   );
 
   const removeJob = useCallback((id: string) => {
-    const t = pollRefs.current.get(id);
-    if (t) clearTimeout(t);
-    pollRefs.current.delete(id);
     abortRefs.current.get(id)?.abort();
     abortRefs.current.delete(id);
     setJobs((prev) => prev.filter((j) => j.id !== id));
   }, []);
 
-  const onUploadSuccess = useCallback(
-    (id: string, jobTitle: string, jobDescription: string, assetId: string) => {
-      // The upload bar finished at 100%; the encode bar starts over at 0
-      // rather than continuing that scale, since they're separate steps.
-      updateJob(id, (j) =>
-        j.state === "error"
-          ? {}
-          : { state: "processing", progress: 0, inLibrary: true },
-      );
-
-      const poll = async () => {
-        const res = await fetch(
-          `/api/admin/livepeer-upload/status?assetId=${assetId}`,
-        );
-        const data = await res.json();
-
-        if (data.status === "ready") {
-          const saveRes = await fetch("/api/admin/videos", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              title: jobTitle,
-              description: jobDescription || undefined,
-              assetId: data.assetId,
-              playbackId: data.playbackId,
-              hlsUrl: data.hlsUrl,
-              posterUrl: data.posterUrl,
-              aspectRatio: data.aspectRatio,
-            }),
-          });
-          if (!saveRes.ok) {
-            updateJob(id, {
-              state: "error",
-              error: "Couldn't save the video to the library.",
-            });
-            return;
-          }
-          const { video } = await saveRes.json();
-          setLibrary((prev) => [...prev, video]);
-          setPage(1);
-          removeJob(id);
-        } else if (data.status === "errored") {
-          updateJob(id, {
-            state: "error",
-            error: "Livepeer couldn't process this video.",
-          });
-        } else {
-          pollRefs.current.set(id, setTimeout(poll, POLL_MS));
-        }
-      };
-      pollRefs.current.set(id, setTimeout(poll, POLL_MS));
-    },
-    [updateJob, removeJob],
-  );
-
-  // The asset (and its upload endpoint) is minted only once a file is
-  // actually chosen — creating it eagerly would burn an asset slot against
-  // the account quota even for an upload that never happens. Each call adds
-  // its own job and returns immediately, so the compose form is free the
-  // moment this fires — a new upload can start while this one is still
-  // uploading or encoding in the background.
+  // Each call adds its own job and returns immediately, so the compose form
+  // is free the moment this fires — a new upload can start while this one is
+  // still encoding or uploading in the background.
   const startUpload = useCallback(
     async (
       original: File,
       jobTitle: string,
       jobDescription: string,
       jobWatermark: WatermarkSettings | null,
+      replaceId?: string,
     ) => {
       const id =
         typeof crypto.randomUUID === "function"
@@ -353,97 +274,95 @@ export default function AdminDashboard({ viewer }: { viewer: Viewer }) {
           description: jobDescription,
           file: original,
           watermark: jobWatermark,
-          state: jobWatermark ? "watermarking" : "uploading",
+          replaceId,
+          state: "encoding",
           progress: 0,
-          inLibrary: false,
         },
       ]);
+      const controller = new AbortController();
+      abortRefs.current.set(id, controller);
+      const { signal } = controller;
+      const onProgress = (fraction: number) => {
+        const pct = Math.round(fraction * 100);
+        updateJob(id, (j) => ({ progress: Math.max(j.progress, pct) }));
+      };
 
-      // The mark is burned in before the Livepeer asset is minted, so a long
-      // re-encode (or a cancel during it) never holds an asset slot.
-      let file = original;
-      if (jobWatermark?.logo) {
-        const controller = new AbortController();
-        abortRefs.current.set(id, controller);
-        try {
-          // Loaded on demand: the encoder library is only needed here.
-          const { burnWatermark, loadWatermarkLogo } = await import(
-            "@/lib/burn-watermark"
-          );
-          const logo = await loadWatermarkLogo(jobWatermark.logo.url);
-          try {
-            file = await burnWatermark(original, jobWatermark, logo, {
-              signal: controller.signal,
-              onProgress: (fraction) => {
-                const pct = Math.round(fraction * 100);
-                updateJob(id, (j) => ({ progress: Math.max(j.progress, pct) }));
-              },
-            });
-          } finally {
-            logo.close();
-          }
-        } catch (err) {
-          // Cancelled: the job is already gone from the list.
-          if (controller.signal.aborted) return;
-          console.error("Watermarking failed", err);
-          updateJob(id, {
-            state: "error",
-            error:
-              err instanceof Error
-                ? err.message
-                : "Couldn't add the watermark.",
-          });
-          return;
-        } finally {
-          abortRefs.current.delete(id);
-        }
-        updateJob(id, { state: "uploading", progress: 0 });
-      }
-
-      let tusEndpoint: string;
-      let assetId: string;
+      let storageId: string | undefined;
       try {
-        const res = await fetch("/api/admin/livepeer-upload", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ name: original.name }),
-        });
-        if (!res.ok) {
-          const body = await res.json().catch(() => null);
-          throw new Error(body?.error ?? "Couldn't start the upload.");
+        // Loaded on demand: the encoder library is only needed here.
+        const [{ encodeVideo, loadWatermarkLogo }, { uploadVideoFiles }] =
+          await Promise.all([
+            import("@/lib/encode-video"),
+            import("@/lib/upload-video"),
+          ]);
+
+        const logo = jobWatermark?.logo
+          ? await loadWatermarkLogo(jobWatermark.logo.url)
+          : null;
+        let encoded;
+        try {
+          encoded = await encodeVideo(
+            original,
+            jobWatermark && logo ? { settings: jobWatermark, logo } : null,
+            { signal, onProgress },
+          );
+        } finally {
+          logo?.close();
         }
-        const data = await res.json();
-        tusEndpoint = data.tusEndpoint;
-        assetId = data.assetId;
-        updateJob(id, { assetId });
+        if (signal.aborted) return;
+
+        updateJob(id, { state: "uploading", progress: 0 });
+        storageId = await uploadVideoFiles(encoded.files, { signal, onProgress });
+
+        updateJob(id, { state: "saving", progress: 100 });
+        const res = await fetch(
+          replaceId ? `/api/admin/videos/${replaceId}` : "/api/admin/videos",
+          {
+            method: replaceId ? "PUT" : "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              title: jobTitle,
+              description: jobDescription || undefined,
+              aspectRatio: encoded.aspectRatio,
+              storageId,
+            }),
+            signal,
+          },
+        );
+        if (!res.ok) throw new Error("Couldn't save the video to the library.");
+        const { video } = (await res.json()) as { video: LibraryVideo };
+        if (replaceId) {
+          setLibrary((prev) => prev.map((v) => (v.id === video.id ? video : v)));
+        } else {
+          setLibrary((prev) => [...prev, video]);
+          setPage(1);
+        }
+        storageId = undefined; // saved: nothing to clean up any more
+        removeJob(id);
       } catch (err) {
+        // Whatever reached R2 for an upload that won't be saved goes.
+        const orphan =
+          storageId ??
+          (err && typeof err === "object" && "storageId" in err
+            ? (err.storageId as string | undefined)
+            : undefined);
+        if (orphan) {
+          void fetch(`/api/admin/upload?storageId=${orphan}`, {
+            method: "DELETE",
+          }).catch(() => {});
+        }
+        // Cancelled: the job is already gone from the list.
+        if (signal.aborted) return;
+        console.error("Upload failed", err);
         updateJob(id, {
           state: "error",
-          error:
-            err instanceof Error ? err.message : "Couldn't start the upload.",
+          error: err instanceof Error ? err.message : "Upload failed.",
         });
-        return;
+      } finally {
+        abortRefs.current.delete(id);
       }
-
-      const upload = new tus.Upload(file, {
-        endpoint: tusEndpoint,
-        metadata: { filename: file.name, filetype: file.type },
-        uploadSize: file.size,
-        onError: (err) => {
-          updateJob(id, {
-            state: "error",
-            error: err.message || "Upload failed.",
-          });
-        },
-        onProgress: (bytesUploaded, bytesTotal) => {
-          const pct = Math.round((bytesUploaded / bytesTotal) * 100);
-          updateJob(id, (j) => ({ progress: Math.max(j.progress, pct) }));
-        },
-        onSuccess: () => onUploadSuccess(id, jobTitle, jobDescription, assetId),
-      });
-      upload.start();
     },
-    [onUploadSuccess, updateJob],
+    [updateJob, removeJob],
   );
 
   const retryJob = useCallback(
@@ -451,25 +370,28 @@ export default function AdminDashboard({ viewer }: { viewer: Viewer }) {
       const job = jobsRef.current.find((j) => j.id === id);
       if (!job) return;
       removeJob(id);
-      void startUpload(job.file, job.title, job.description, job.watermark);
+      void startUpload(
+        job.file,
+        job.title,
+        job.description,
+        job.watermark,
+        job.replaceId,
+      );
     },
     [removeJob, startUpload],
   );
 
-  // Stops polling and drops the job locally right away — the encode running
-  // on Livepeer's side isn't worth waiting on a response for — then best-
-  // effort deletes the asset so it doesn't sit around against the quota.
-  const cancelJob = useCallback(
-    (id: string) => {
-      const job = jobsRef.current.find((j) => j.id === id);
-      removeJob(id);
-      if (job?.assetId) {
-        void fetch(`/api/admin/livepeer-upload?assetId=${job.assetId}`, {
-          method: "DELETE",
-        }).catch(() => {});
-      }
-    },
-    [removeJob],
+  // A re-upload onto a lost entry keeps its title and description, and takes
+  // the saved watermark default — there's no compose form for it.
+  const replaceInputRef = useRef<HTMLInputElement>(null);
+  const [replaceTarget, setReplaceTarget] = useState<LibraryVideo | null>(null);
+  const reuploadInto = (video: LibraryVideo) => {
+    setReplaceTarget(video);
+    replaceInputRef.current?.click();
+  };
+  const replacing = useMemo(
+    () => new Set(jobs.filter((j) => j.state !== "error").map((j) => j.replaceId)),
+    [jobs],
   );
 
   // The two ways a file arrives — dropped on the zone or picked through the
@@ -545,6 +467,7 @@ export default function AdminDashboard({ viewer }: { viewer: Viewer }) {
   }));
 
   const landscapeCount = library.filter(isLandscape).length;
+  const lostCount = library.filter((v) => v.lost).length;
   const watermarkStatus = !watermark
     ? "—"
     : !watermark.logo
@@ -571,11 +494,45 @@ export default function AdminDashboard({ viewer }: { viewer: Viewer }) {
               description="The site's spiral plays this whole library in upload order and loops round it, so no video repeats until every other one has been shown. Vertical and horizontal videos can be mixed freely."
             />
 
+            {lostCount > 0 && (
+              <Alert className="mb-6">
+                <CircleAlert />
+                <AlertDescription>
+                  {lostCount === 1 ? "1 video was" : `${lostCount} videos were`} lost
+                  when Livepeer Studio, the previous video host, shut down. They’re
+                  hidden from the site until you re-upload their files from the list
+                  below — title, description and place in the order are kept.
+                </AlertDescription>
+              </Alert>
+            )}
+            {libraryEditable && (
+              <input
+                ref={replaceInputRef}
+                type="file"
+                accept="video/*"
+                hidden
+                onChange={(e) => {
+                  const file = e.target.files?.[0];
+                  e.target.value = "";
+                  if (!file || !replaceTarget) return;
+                  void startUpload(
+                    file,
+                    replaceTarget.title,
+                    replaceTarget.description ?? "",
+                    watermarkAvailable && watermark?.enabled ? watermark : null,
+                    replaceTarget.id,
+                  );
+                  setReplaceTarget(null);
+                }}
+              />
+            )}
+
             <div className="mb-6 grid grid-cols-2 gap-3 lg:grid-cols-4">
               <StatCard
                 label="Videos"
                 icon={Film}
                 value={loaded ? library.length : <Skeleton className="h-8 w-10" />}
+                hint={lostCount ? `${lostCount} to re-upload` : undefined}
               />
               <StatCard
                 label="In progress"
@@ -656,7 +613,7 @@ export default function AdminDashboard({ viewer }: { viewer: Viewer }) {
                         />
                         <span className="grid gap-0.5">
                           Add watermark
-                          {!watermarkSupported ? (
+                          {!canEncode ? (
                             <span className="text-xs text-muted-foreground">
                               Not supported in this browser
                             </span>
@@ -680,7 +637,13 @@ export default function AdminDashboard({ viewer }: { viewer: Viewer }) {
                       {/* Uploads and encodes run in the background per job, so this
                           stays available the whole time — starting one never waits
                           on another. */}
-                      {title.trim() ? (
+                      {!canEncode ? (
+                        <div className="flex min-h-32 flex-col items-center justify-center gap-2 rounded-lg border border-dashed border-border bg-muted/50 p-4 text-center text-xs text-muted-foreground">
+                          <CircleAlert className="size-5" />
+                          This browser can’t encode video. Use a recent Chrome,
+                          Edge or Safari to upload.
+                        </div>
+                      ) : title.trim() ? (
                         <div
                           onDragOver={(e) => {
                             e.preventDefault();
@@ -729,13 +692,9 @@ export default function AdminDashboard({ viewer }: { viewer: Viewer }) {
                         </div>
                       )}
 
-                      {/* Once a job's bytes reach Livepeer it moves over into the
-                          Library list to encode in place — only jobs still being
-                          sent (or that failed before ever reaching Livepeer) show
-                          here. */}
-                      {jobs
-                        .filter((job) => !job.inLibrary)
-                        .map((job) => (
+                      {/* Every job stays here from encode to save; it joins the
+                          list on the left only once it plays. */}
+                      {jobs.map((job) => (
                           <div
                             key={job.id}
                             className="grid gap-2 rounded-lg border border-border p-3"
@@ -772,6 +731,11 @@ export default function AdminDashboard({ viewer }: { viewer: Viewer }) {
                               <>
                                 <p className="flex justify-between gap-2 text-sm">
                                   <span className="min-w-0 truncate">
+                                    {job.replaceId && (
+                                      <span className="text-muted-foreground">
+                                        Re-upload ·{" "}
+                                      </span>
+                                    )}
                                     {job.title}
                                   </span>
                                   <span className="shrink-0 tabular-nums text-muted-foreground">
@@ -780,10 +744,14 @@ export default function AdminDashboard({ viewer }: { viewer: Viewer }) {
                                 </p>
                                 <Progress value={job.progress} />
                                 <p className="flex justify-between gap-2 text-xs text-muted-foreground">
-                                  {job.state === "watermarking"
-                                    ? "Adding watermark…"
-                                    : "Uploading…"}
-                                  {job.state === "watermarking" && (
+                                  {job.state === "encoding"
+                                    ? job.watermark
+                                      ? "Encoding with watermark…"
+                                      : "Encoding…"
+                                    : job.state === "uploading"
+                                      ? "Uploading…"
+                                      : "Saving…"}
+                                  {job.state !== "saving" && (
                                     <button
                                       type="button"
                                       onClick={() => removeJob(job.id)}
@@ -793,9 +761,9 @@ export default function AdminDashboard({ viewer }: { viewer: Viewer }) {
                                     </button>
                                   )}
                                 </p>
-                                {job.state === "watermarking" && (
+                                {job.state === "encoding" && (
                                   <p className="text-xs text-muted-foreground">
-                                    Keep this tab open — the watermark is added on
+                                    Keep this tab open — the video is encoded on
                                     this device before the upload starts.
                                   </p>
                                 )}
@@ -826,71 +794,13 @@ export default function AdminDashboard({ viewer }: { viewer: Viewer }) {
                         </div>
                       ))}
                     </div>
-                  ) : sortedLibrary.length === 0 && pendingJobs.length === 0 ? (
+                  ) : sortedLibrary.length === 0 ? (
                     <div className="flex flex-col items-center gap-2 px-4 py-10 text-center text-sm text-muted-foreground">
                       <Film className="size-6" />
                       No videos uploaded yet.
                     </div>
                   ) : (
                     <div className="-mt-(--card-spacing) divide-y divide-border">
-                      {/* Uploaded jobs land here the moment their bytes reach
-                          Livepeer, encoding in place, only on the newest page —
-                          they behave like a video that hasn't finished
-                          processing yet, not a separate queue. */}
-                      {currentPage === 1 &&
-                        pendingJobs.map((job) => (
-                          <div
-                            key={job.id}
-                            className="flex items-center gap-3 px-4 py-3"
-                          >
-                            <div className="relative flex h-14 w-9 shrink-0 items-center justify-center overflow-hidden rounded-md bg-muted text-muted-foreground ring-1 ring-foreground/10">
-                              {job.state === "error" ? (
-                                <CircleAlert className="size-4 text-destructive" />
-                              ) : (
-                                <div className="loading-stripes absolute inset-0" />
-                              )}
-                            </div>
-                            <div className="min-w-0 flex-1">
-                              <p className="truncate text-sm">{job.title}</p>
-                              {job.state === "error" ? (
-                                <p className="truncate text-xs text-destructive">
-                                  {job.error ?? "Something went wrong."}
-                                </p>
-                              ) : (
-                                <p className="flex items-center gap-1.5 truncate text-xs text-muted-foreground">
-                                  <Loader2 className="size-3 shrink-0 animate-spin" />
-                                  Encoding…
-                                </p>
-                              )}
-                            </div>
-                            {job.state === "error" ? (
-                              <>
-                                <Button
-                                  variant="ghost"
-                                  size="sm"
-                                  onClick={() => retryJob(job.id)}
-                                >
-                                  Try again
-                                </Button>
-                                <Button
-                                  variant="ghost"
-                                  size="sm"
-                                  onClick={() => removeJob(job.id)}
-                                >
-                                  Dismiss
-                                </Button>
-                              </>
-                            ) : (
-                              <Button
-                                variant="ghost"
-                                size="sm"
-                                onClick={() => cancelJob(job.id)}
-                              >
-                                Cancel
-                              </Button>
-                            )}
-                          </div>
-                        ))}
                       {pageItems.map((video) => (
                         <div
                           key={video.id}
@@ -899,7 +809,13 @@ export default function AdminDashboard({ viewer }: { viewer: Viewer }) {
                           {/* A fixed square slot, so rows line up whichever way
                               round the thumbnail is. */}
                           <div className="flex size-14 shrink-0 items-center justify-center">
-                            {video.posterUrl ? (
+                            {video.lost ? (
+                              <div
+                                className={`${isLandscape(video) ? "h-9 w-14" : "h-14 w-9"} flex items-center justify-center rounded-md bg-destructive/10 text-destructive ring-1 ring-destructive/20`}
+                              >
+                                <CircleAlert className="size-4" />
+                              </div>
+                            ) : video.posterUrl ? (
                               // eslint-disable-next-line @next/next/no-img-element
                               <img
                                 src={video.posterUrl}
@@ -921,6 +837,11 @@ export default function AdminDashboard({ viewer }: { viewer: Viewer }) {
                                 {video.description}
                               </p>
                             )}
+                            {video.lost && (
+                              <p className="truncate text-xs text-destructive">
+                                File lost — hidden from the site until re-uploaded
+                              </p>
+                            )}
                             <p className="mt-0.5 flex items-center gap-2 text-xs text-muted-foreground">
                               <span>{dateFormat.format(video.createdAt)}</span>
                               <span className="rounded bg-muted px-1 text-[0.65rem] tabular-nums">
@@ -930,6 +851,21 @@ export default function AdminDashboard({ viewer }: { viewer: Viewer }) {
                           </div>
                           {libraryEditable && (
                             <>
+                              {video.lost && (
+                                <Button
+                                  variant="outline"
+                                  size="sm"
+                                  disabled={!canEncode || replacing.has(video.id)}
+                                  onClick={() => reuploadInto(video)}
+                                >
+                                  {replacing.has(video.id) ? (
+                                    <Loader2 className="animate-spin" />
+                                  ) : (
+                                    <Upload />
+                                  )}
+                                  Re-upload
+                                </Button>
+                              )}
                               <Button
                                 variant="ghost"
                                 size="icon-sm"
@@ -958,7 +894,8 @@ export default function AdminDashboard({ viewer }: { viewer: Viewer }) {
                                     </AlertDialogTitle>
                                     <AlertDialogDescription>
                                       “{video.title}” will be removed from the library
-                                      and deleted from Livepeer. This can’t be undone.
+                                      and its files deleted from storage. This can’t be
+                                      undone.
                                     </AlertDialogDescription>
                                   </AlertDialogHeader>
                                   <AlertDialogFooter>

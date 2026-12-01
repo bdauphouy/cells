@@ -1,42 +1,122 @@
 import { db } from "@/lib/kv";
-import { livepeer, resolvePlayback } from "@/lib/livepeer";
+import { MASTER_PLAYLIST, POSTER_FILE, publicUrl, videoPrefix } from "@/lib/r2";
+
+/* What Redis holds per video. Videos live in Cloudflare R2 under
+ * `storageKey`; public URLs are derived from it at read time, so moving the
+ * bucket to another domain never means rewriting stored entries.
+ *
+ * Entries without a `storageKey` date from Livepeer Studio, which shut down
+ * in December 2026 and deleted every asset. Their title, description and
+ * place in the order are still worth keeping, so they stay in the list as
+ * "lost" until the admin re-uploads the file onto them.
+ */
+type StoredVideo = {
+  id: string;
+  title: string;
+  description?: string;
+  aspectRatio: string; // "W:H", e.g. "16:9"
+  createdAt: number;
+  storageKey?: string;
+  // Livepeer leftovers, kept only so old entries still parse.
+  assetId?: string;
+  playbackId?: string;
+  hlsUrl?: string;
+  posterUrl?: string;
+};
 
 export type LibraryVideo = {
   id: string;
   title: string;
   description?: string;
-  assetId: string; // Livepeer asset id — needed to delete the asset itself
-  playbackId: string;
-  hlsUrl: string;
-  posterUrl?: string;
-  aspectRatio: string; // "W:H", e.g. "16:9"
+  aspectRatio: string;
   createdAt: number;
+  hlsUrl: string | null; // null while the video is lost
+  posterUrl?: string;
+  lost: boolean;
 };
 
+// The key predates the move to R2; renaming it would orphan the library.
 const LIBRARY_KEY = "livepeer:library";
 
-export async function getLibrary(): Promise<LibraryVideo[]> {
-  return (await db().get<LibraryVideo[]>(LIBRARY_KEY)) ?? [];
+async function getStored(): Promise<StoredVideo[]> {
+  return (await db().get<StoredVideo[]>(LIBRARY_KEY)) ?? [];
 }
 
-export async function addLibraryVideo(
-  entry: Omit<LibraryVideo, "id" | "createdAt">,
-): Promise<LibraryVideo> {
-  const video: LibraryVideo = {
-    ...entry,
+function toLibraryVideo(video: StoredVideo): LibraryVideo {
+  const base = {
+    id: video.id,
+    title: video.title,
+    description: video.description,
+    aspectRatio: video.aspectRatio,
+    createdAt: video.createdAt,
+  };
+  if (!video.storageKey) return { ...base, hlsUrl: null, lost: true };
+  return {
+    ...base,
+    hlsUrl: publicUrl(`${video.storageKey}/${MASTER_PLAYLIST}`),
+    posterUrl: publicUrl(`${video.storageKey}/${POSTER_FILE}`),
+    lost: false,
+  };
+}
+
+export async function getLibrary(): Promise<LibraryVideo[]> {
+  return (await getStored()).map(toLibraryVideo);
+}
+
+export async function getStoredVideo(id: string): Promise<StoredVideo | null> {
+  return (await getStored()).find((v) => v.id === id) ?? null;
+}
+
+export async function addLibraryVideo(entry: {
+  title: string;
+  description?: string;
+  aspectRatio: string;
+  storageId: string;
+}): Promise<LibraryVideo> {
+  const video: StoredVideo = {
     id: crypto.randomUUID(),
+    title: entry.title,
+    description: entry.description,
+    aspectRatio: entry.aspectRatio,
+    storageKey: videoPrefix(entry.storageId),
     createdAt: Date.now(),
   };
-  const library = await getLibrary();
+  const library = await getStored();
   library.push(video);
   await db().set(LIBRARY_KEY, library);
-  return video;
+  return toLibraryVideo(video);
+}
+
+/* Puts new media onto an existing entry — how a lost video comes back, and
+ * also how a live one gets its file swapped. Title, description, createdAt
+ * and position are untouched, so the spiral's order doesn't change. Returns
+ * the previous storage key so the caller can clean it up.
+ */
+export async function replaceLibraryMedia(
+  id: string,
+  media: { aspectRatio: string; storageId: string },
+): Promise<{ video: LibraryVideo; previousKey?: string } | null> {
+  const library = await getStored();
+  const index = library.findIndex((v) => v.id === id);
+  if (index === -1) return null;
+  const previous = library[index];
+  const next: StoredVideo = {
+    id: previous.id,
+    title: previous.title,
+    description: previous.description,
+    createdAt: previous.createdAt,
+    aspectRatio: media.aspectRatio,
+    storageKey: videoPrefix(media.storageId),
+  };
+  library[index] = next;
+  await db().set(LIBRARY_KEY, library);
+  return { video: toLibraryVideo(next), previousKey: previous.storageKey };
 }
 
 export async function removeLibraryVideo(
   id: string,
-): Promise<LibraryVideo | null> {
-  const library = await getLibrary();
+): Promise<StoredVideo | null> {
+  const library = await getStored();
   const index = library.findIndex((v) => v.id === id);
   if (index === -1) return null;
   const [removed] = library.splice(index, 1);
@@ -48,57 +128,13 @@ export async function updateLibraryVideo(
   id: string,
   updates: { title?: string; description?: string },
 ): Promise<LibraryVideo | null> {
-  const library = await getLibrary();
+  const library = await getStored();
   const video = library.find((v) => v.id === id);
   if (!video) return null;
   if (updates.title !== undefined) video.title = updates.title;
   if (updates.description !== undefined) video.description = updates.description;
   await db().set(LIBRARY_KEY, library);
-  return video;
-}
-
-// Livepeer is the actual source of truth for what assets exist — videos can
-// land there without going through this app's upload flow (e.g. uploaded
-// straight from Livepeer Studio), and assets can vanish the same way. Called
-// on every admin dashboard load so both directions stay caught up: ready
-// assets we don't know about yet get added, and entries whose asset no
-// longer exists upstream get dropped.
-export async function reconcileLibrary(): Promise<LibraryVideo[]> {
-  const library = await getLibrary();
-  const { data: assets } = await livepeer().asset.getAll();
-  const remoteAssets = assets ?? [];
-  const remoteIds = new Set(remoteAssets.map((a) => a.id));
-
-  let changed = false;
-  const next = library.filter((v) => {
-    const keep = remoteIds.has(v.assetId);
-    if (!keep) changed = true;
-    return keep;
-  });
-
-  const knownIds = new Set(next.map((v) => v.assetId));
-  const newlyReady = remoteAssets.filter(
-    (a) => a.status?.phase === "ready" && a.playbackId && !knownIds.has(a.id),
-  );
-
-  for (const asset of newlyReady) {
-    const playback = await resolvePlayback(asset.playbackId!);
-    if (!playback) continue;
-    next.push({
-      id: crypto.randomUUID(),
-      title: asset.name,
-      assetId: asset.id,
-      playbackId: asset.playbackId!,
-      hlsUrl: playback.hlsUrl,
-      posterUrl: playback.posterUrl,
-      aspectRatio: playback.aspectRatio,
-      createdAt: asset.createdAt ?? Date.now(),
-    });
-    changed = true;
-  }
-
-  if (changed) await db().set(LIBRARY_KEY, next);
-  return next;
+  return toLibraryVideo(video);
 }
 
 export type ResolvedCard = {
@@ -109,18 +145,26 @@ export type ResolvedCard = {
   description?: string;
 };
 
-// What the carousel actually needs: the library once each, in upload order.
-// No padding — the spiral loops it on its own (see SpiralCarousel's
-// assignMedia), which is the only way to guarantee a clip doesn't come back
-// until every other one has been shown. Padding it here, and then having the
-// phone cut the padded list short, is what put repeats four cards apart.
+// What the carousel actually needs: the playable library once each, in upload
+// order. Lost entries are skipped — a card with nothing behind it would be a
+// hole in the spiral. No padding — the spiral loops it on its own (see
+// SpiralCarousel's assignMedia), which is the only way to guarantee a clip
+// doesn't come back until every other one has been shown. Padding it here,
+// and then having the phone cut the padded list short, is what put repeats
+// four cards apart.
 export async function resolveCards(): Promise<ResolvedCard[]> {
   const library = await getLibrary();
-  return library.map((video) => ({
-    hlsUrl: video.hlsUrl,
-    posterUrl: video.posterUrl,
-    aspectRatio: video.aspectRatio,
-    title: video.title,
-    description: video.description,
-  }));
+  return library.flatMap((video) =>
+    video.hlsUrl
+      ? [
+          {
+            hlsUrl: video.hlsUrl,
+            posterUrl: video.posterUrl,
+            aspectRatio: video.aspectRatio,
+            title: video.title,
+            description: video.description,
+          },
+        ]
+      : [],
+  );
 }
