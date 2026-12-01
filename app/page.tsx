@@ -2,16 +2,27 @@ import CarouselExperience from "@/components/CarouselExperience";
 import CoffeeMode from "@/components/CoffeeMode";
 import Cursor from "@/components/Cursor";
 import HeroOverlay from "@/components/HeroOverlay";
+import Maintenance from "@/components/Maintenance";
 import VisitTracker from "@/components/VisitTracker";
 import { socialHref } from "@/lib/hero-catalog";
 import { getHeroSettings, type HeroSettings } from "@/lib/hero-settings";
 import { resolveCards } from "@/lib/library";
 import { SITE_DESCRIPTION, SITE_NAME, SITE_URL } from "@/lib/site";
+import type { Metadata } from "next";
 import Image from "next/image";
 
 // The admin page writes to Redis without redeploying, so this route can't be
 // statically frozen at build time — it has to re-read on every request.
 export const dynamic = "force-dynamic";
+
+// Set MAINTENANCE_MODE=1 in the environment (and redeploy) to swap the whole
+// page for a holding screen. Read per request, since the page is dynamic.
+const inMaintenance = () => process.env.MAINTENANCE_MODE === "1";
+
+// Keeps the holding screen out of search results while it's up.
+export function generateMetadata(): Metadata {
+  return inMaintenance() ? { robots: { index: false, follow: false } } : {};
+}
 
 // Nearly everything on this page is drawn into a WebGL canvas, so the markup a
 // crawler sees is thin. This spells the same thing out in a form search
@@ -51,6 +62,7 @@ function profileJsonLd(settings: HeroSettings) {
 }
 
 export default async function Home() {
+  if (inMaintenance()) return <Maintenance />;
   const [cards, heroSettings] = await Promise.all([resolveCards(), getHeroSettings()]);
   return (
     <>
